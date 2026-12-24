@@ -159,6 +159,26 @@ def load_showdown():
     return pokedex, moves, move_texts, matrix, legal, items, learnsets, abil_texts
 
 
+# ------------------------------------------------------------- Regulation
+def current_regulation():
+    """Newest Champions regulation on Showdown, e.g. ("M-D", "md")."""
+    text = fetch(f"{PS_RAW}/config/formats.ts", "formats.ts")
+    regs = re.findall(r"\[Gen 9 Champions\] (?:VGC \d{4}|BSS) Reg ([A-Z])-([A-Z])", text)
+    if not regs:
+        return None, None
+    a, b = max(regs)
+    return f"{a}-{b}", (a + b).lower()
+
+
+def reg_of(fmt):
+    m = re.search(r"reg([a-z]{2})$", fmt or "")
+    return m.group(1) if m else None
+
+
+def reg_label(code):
+    return f"{code[0].upper()}-{code[1].upper()}" if code else None
+
+
 # ------------------------------------------------------------- Smogon stats
 def latest_smogon():
     index = fetch(f"{SMOGON}/", "smogon_index.html")
@@ -250,6 +270,90 @@ def load_pikalytics(fmt):
     return usage, teams, date.group(1) if date else None
 
 
+def _pct_list(text, header):
+    sec = text.split(f"## {header}", 1)
+    if len(sec) < 2:
+        return []
+    sec = sec[1].split("\n## ", 1)[0]
+    return [(n.strip(), float(v)) for n, v in re.findall(r"^- \*\*(.+?)\*\*: ([\d.]+)%", sec, re.M)]
+
+
+def load_pikalytics_sets(fmt, names, species, items):
+    """Per-Pokemon sets from Pikalytics' AI pages (used while Smogon has no stats for the regulation)."""
+    item_ids = {to_id(v["name"]): k for k, v in items.items()}
+    out = {}
+    for name in names:
+        text = fetch(f"https://www.pikalytics.com/ai/pokedex/{fmt}/{name}", f"pika_{fmt}_{to_id(name)}.md", required=False)
+        if not text or "## Common Moves" not in text:
+            continue
+        pid = to_id(name)
+        if pid not in species:
+            continue
+        moves = [[to_id(n), round(v, 1)] for n, v in _pct_list(text, "Common Moves") if v >= 1][:10]
+        its = [[item_ids.get(to_id(n), to_id(n)), round(v, 1)] for n, v in _pct_list(text, "Common Items") if v >= 1 and to_id(n) != "nothing"][:8]
+        abil = [[to_id(n), round(v, 1)] for n, v in _pct_list(text, "Common Abilities") if v >= 1][:3]
+        mates = [[to_id(n), round(v, 1)] for n, v in _pct_list(text, "Common Teammates")][:12]
+        spreads = []
+        m = re.search(r"\*\*Top on ladder\*\*: (\w+) nature \(([\d.]+)%\), ([^(]+?) SP spread \(([\d.]+)%\)", text)
+        if m:
+            sp = [0] * 6
+            for v, stat in re.findall(r"(\d+) (HP|Atk|Def|SpA|SpD|Spe)", m.group(3)):
+                sp[["HP", "Atk", "Def", "SpA", "SpD", "Spe"].index(stat)] = int(v)
+            spreads.append([m.group(1), sp, float(m.group(4))])
+        out[pid] = {"moves": moves, "items": its, "abilities": abil, "mates": mates, "spreads": spreads}
+        time.sleep(0.2 if not OFFLINE else 0)
+    return out
+
+
+def apply_new_regulation_doubles(doubles, pk_usage, pk_sets, species):
+    """Replaces the older regulation's Doubles stats with Pikalytics data for the new one.
+    Pikalytics counts Megas under the base Pokemon, so usage is split by Mega Stone share."""
+    megas = {}  # base id -> [(mega id, stone)]
+    for sid, p in species.items():
+        if "Mega" in p.get("forme", "") and p.get("requiredItem"):
+            megas.setdefault(to_id(p["baseSpecies"]), []).append((sid, to_id(p["requiredItem"])))
+    new = {}
+    ranked = sorted(pk_usage.items(), key=lambda kv: -kv[1]["tourUsage"])
+    for pid, u in ranked:
+        sets = pk_sets.get(pid)
+        if not sets or pid not in species:
+            continue
+        old = doubles.get(pid, {})
+        stone_share = {}
+        for mid, stone in megas.get(pid, []):
+            share = next((v for i, v in sets["items"] if i == stone), 0) / 100
+            if share > 0:
+                stone_share[mid] = (stone, share)
+        regular = max(0.0, 1 - sum(sh for _, sh in stone_share.values()))
+        base_items = [[i, v] for i, v in sets["items"] if i not in {st for st, _ in stone_share.values()}]
+        tot = sum(v for _, v in base_items) or 1
+        entry = {
+            "usage": round(u["tourUsage"] * regular, 2), "moves": sets["moves"],
+            "items": [[i, round(v / tot * 100, 1)] for i, v in base_items],
+            "abilities": sets["abilities"], "spreads": sets["spreads"] or old.get("spreads", []),
+            "mates": sets["mates"], "counters": old.get("counters", []),
+            "tourUsage": u["tourUsage"], "winrate": u["winrate"],
+        }
+        if regular >= 0.05:
+            new[pid] = entry
+        for mid, (stone, share) in stone_share.items():
+            ab = list(species[mid]["abilities"].values())
+            new[mid] = dict(entry, usage=round(u["tourUsage"] * share, 2), items=[[stone, 100.0]],
+                            abilities=[[to_id(ab[0]), 100.0]],
+                            counters=doubles.get(mid, {}).get("counters", []))
+    # Pokemon outside Pikalytics' top list keep their old sets, ranked below the new data
+    # (scaled together, so their order from the old regulation is kept)
+    floor = min((v["tourUsage"] for v in new.values()), default=1)
+    rest = {pid: d for pid, d in doubles.items() if pid not in new}
+    top_rest = max((d["usage"] for d in rest.values()), default=1) or 1
+    scale = min(0.25, floor * 0.9 / top_rest)
+    for pid, d in rest.items():
+        new[pid] = dict(d, usage=round(d["usage"] * scale, 3))
+    for rank, pid in enumerate(sorted(new, key=lambda k: -new[k]["usage"]), 1):
+        new[pid]["rank"] = rank
+    return new
+
+
 # ------------------------------------------------------------- Build
 def main():
     print("Loading Showdown data…")
@@ -272,11 +376,28 @@ def main():
     battles_s = load_chaos(month, fmt_s, 1500)["info"]["number of battles"]
     battles_d = load_chaos(month, fmt_d, 1500)["info"]["number of battles"]
 
+    reg_name, reg_code = current_regulation()
+    print(f"Current regulation: {reg_name}")
     print("Pikalytics…")
-    pk_usage, pk_teams, pk_date = load_pikalytics(fmt_d)
-    for pid, d in pk_usage.items():
-        if pid in doubles:
-            doubles[pid].update(d)
+    pk_fmt = fmt_d
+    if reg_code and reg_code != reg_of(fmt_d):
+        pk_fmt = f"gen9championsvgc2026reg{reg_code}"
+    pk_usage, pk_teams, pk_date = load_pikalytics(pk_fmt)
+    if not pk_usage and pk_fmt != fmt_d:
+        pk_fmt = fmt_d
+        pk_usage, pk_teams, pk_date = load_pikalytics(fmt_d)
+    doubles_reg = reg_of(fmt_d)
+    if pk_fmt != fmt_d:
+        # Smogon has no stats for the new regulation yet: take Doubles sets from Pikalytics
+        names = re.findall(r"^\| \d+ \| \*\*(.+?)\*\* \|", fetch(f"{PIKA}/{pk_fmt}", f"pika_{pk_fmt}.md"), re.M)
+        print(f"  {pk_fmt}: {len(names)} Pokemon pages")
+        pk_sets = load_pikalytics_sets(pk_fmt, names, species, items)
+        doubles = apply_new_regulation_doubles(doubles, pk_usage, pk_sets, species)
+        doubles_reg = reg_code
+    else:
+        for pid, d in pk_usage.items():
+            if pid in doubles:
+                doubles[pid].update(d)
 
     # Build Pokemon list
     used_moves = set()
@@ -351,9 +472,12 @@ def main():
             "smogonMonth": month, "singlesFormat": fmt_s, "doublesFormat": fmt_d,
             "singlesBattles": battles_s, "doublesBattles": battles_d,
             "pikalyticsDate": pk_date,
+            "regulation": reg_name or reg_label(reg_of(fmt_d)),
+            "singlesRegulation": reg_label(reg_of(fmt_s)),
+            "doublesRegulation": reg_label(doubles_reg),
             "sources": [
                 "Smogon ladder statistics (smogon.com/stats) – usage, sets, Stat Point spreads, teammates, checks & counters",
-                "Pikalytics (pikalytics.com) – tournament usage, win rates and top teams (Doubles)",
+                "Pikalytics (pikalytics.com) – tournament usage, win rates, top teams and (before Smogon has a new regulation) sets (Doubles)",
                 "Pokémon Showdown data (Champions mod) – legal Pokémon, items, moves, learnsets, base stats",
                 "Champdex (champdex.com) – format rules: Lv. 50, 66 Stat Points (max 32 per stat)",
             ],
