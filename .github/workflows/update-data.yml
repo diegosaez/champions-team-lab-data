@@ -18,6 +18,21 @@ jobs:
           python-version: "3.12"
       - name: Build data
         run: python3 -I scripts/build_data.py --out data/gamedata.json --sprites data/sprites
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build the Showdown engine (newest Champions regulation)
+        continue-on-error: true   # never blocks the data update
+        run: |
+          set -e
+          mkdir -p /tmp/ps /tmp/nm /tmp/sdout
+          curl -sfL https://codeload.github.com/smogon/pokemon-showdown/tar.gz/refs/heads/master | tar xz -C /tmp/ps
+          (cd /tmp/nm && npm init -y >/dev/null && npm install --ignore-scripts --no-audit --no-fund esbuild@0.28.2 ts-chacha20@1.2.0)
+          SHOWDOWN_SRC=/tmp/ps/pokemon-showdown-master NODE_MODULES=/tmp/nm/node_modules node scripts/showdown/build.mjs entry.ts /tmp/sdout/showdown.js --minify
+          # Publish only when the engine itself changed (the manifest's date changes every build)
+          if [ ! -f data/showdown.js ] || ! cmp -s /tmp/sdout/showdown.js data/showdown.js; then
+            cp /tmp/sdout/showdown.js /tmp/sdout/showdown-version.json data/
+          fi
       - name: Publish only if the stats changed
         run: |
           python3 - <<'PY'
